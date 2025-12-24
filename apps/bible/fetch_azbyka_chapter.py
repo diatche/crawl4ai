@@ -422,7 +422,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not args.no_merge:
             is_full = verses_spec is None and args.max_verses is None
             merged_name = merged_filename(chapter_ref_str, verses_spec=verses_spec, is_full_chapter=is_full)
-            merged_path = out_dir / merged_name
+            # Write combined file outside the chapter folder (into the book folder).
+            merged_path = out_base / ch.book_dir / merged_name
             merged_path.write_text("\n\n---\n\n".join(docs).rstrip() + "\n", encoding="utf-8")
 
     asyncio.run(run())

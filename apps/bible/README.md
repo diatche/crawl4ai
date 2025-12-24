@@ -25,10 +25,10 @@ Filename is based on the query (`Mt.1:1`) with `:` replaced by `.` → `Mt.1.1.m
 
 ### Merged output
 
-The script also writes a merged markdown file in the same folder:
+The script also writes a merged markdown file **outside the chapter folder**, in the book folder:
 
-- **Whole chapter**: `Mt.1.md`
-- **Selected verses**: `Mt.1.1,3-5.md` (from `Mt.1.1,3-5` or `--verses "1,3-5"`)
+- **Whole chapter**: `apps/output/Mt/Mt.1.md`
+- **Selected verses**: `apps/output/Mt/Mt.1.1,3-5.md` (from `Mt.1.1,3-5` or `--verses "1,3-5"`)
 
 ### Options
 
