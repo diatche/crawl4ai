@@ -54,6 +54,32 @@ def parse_chapter_ref(s: str) -> ChapterRef:
         raise ValueError("Chapter must be >= 1")
     return ChapterRef(book=book, chapter=chapter)
 
+def parse_chapter_and_optional_verses(s: str) -> Tuple[ChapterRef, str, Optional[str]]:
+    """
+    Accept either:
+      - "Mt.1" (whole chapter)
+      - "Mt.1.1,3-5" (chapter + verses spec)
+
+    Returns (chapter_ref, chapter_ref_str, verses_spec_or_none)
+    """
+    s = s.strip()
+    m = re.fullmatch(r"([A-Za-z0-9]{1,10})\.(\d{1,3})(?:\.(.+))?", s)
+    if not m:
+        raise ValueError(
+            f"Invalid ref '{s}'. Expected 'Mt.1' or 'Mt.1.1,3-5'."
+        )
+    book = m.group(1)
+    chapter = int(m.group(2))
+    if chapter <= 0:
+        raise ValueError("Chapter must be >= 1")
+    chapter_ref_str = f"{book}.{chapter}"
+    verses_spec = m.group(3)
+    if verses_spec is not None:
+        verses_spec = verses_spec.strip()
+        if not verses_spec:
+            raise ValueError(f"Invalid ref '{s}': empty verses spec after the second dot.")
+    return ChapterRef(book=book, chapter=chapter), chapter_ref_str, verses_spec
+
 
 def verse_url(ch: ChapterRef, verse: int) -> str:
     # Use the exact format the user provided, encoded as a query string.
@@ -246,7 +272,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Fetch per-verse markdown from azbyka.ru for a given chapter via Crawl4AI library."
     )
-    parser.add_argument("chapter", help="Chapter ref like 'Mt.1'")
+    parser.add_argument(
+        "ref",
+        help="Chapter ref like 'Mt.1' or 'Mt.1.1,3-5' (chapter + verses spec).",
+    )
     parser.add_argument(
         "--output-base",
         default=str(Path("apps") / "output"),
@@ -287,13 +316,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
 
     args = parser.parse_args(argv)
-    ch = parse_chapter_ref(args.chapter)
+    ch, chapter_ref_str, verses_from_ref = parse_chapter_and_optional_verses(args.ref)
     out_base = Path(args.output_base)
 
     discovered = discover_verse_numbers(ch)
 
-    if args.verses is not None:
-        requested = parse_verse_spec(args.verses)
+    if verses_from_ref is not None and args.verses is not None:
+        raise SystemExit("Provide verses either in the ref (e.g. 'Mt.1.1,3-5') or via --verses, not both.")
+    if verses_from_ref is not None and args.max_verses is not None:
+        raise SystemExit("Cannot combine a verses spec in the ref with --max-verses.")
+
+    verses_spec = verses_from_ref if verses_from_ref is not None else args.verses
+
+    if verses_spec is not None:
+        requested = parse_verse_spec(verses_spec)
         discovered_set = set(discovered)
         missing = [v for v in requested if v not in discovered_set]
         if missing:
@@ -339,8 +375,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             docs.append(doc)
 
         if not args.no_merge:
-            is_full = args.verses is None and args.max_verses is None
-            merged_name = merged_filename(args.chapter, verses_spec=args.verses, is_full_chapter=is_full)
+            is_full = verses_spec is None and args.max_verses is None
+            merged_name = merged_filename(chapter_ref_str, verses_spec=verses_spec, is_full_chapter=is_full)
             merged_path = out_dir / merged_name
             merged_path.write_text("\n\n---\n\n".join(docs).rstrip() + "\n", encoding="utf-8")
 

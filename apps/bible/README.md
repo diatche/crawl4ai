@@ -28,11 +28,17 @@ Filename is based on the query (`Mt.1:1`) with `:` replaced by `.` → `Mt.1.1.m
 The script also writes a merged markdown file in the same folder:
 
 - **Whole chapter**: `Mt.1.md`
-- **Selected verses**: `Mt.1.1,3-5.md` (from `--verses "1,3-5"`)
+- **Selected verses**: `Mt.1.1,3-5.md` (from `Mt.1.1,3-5` or `--verses "1,3-5"`)
 
 ### Options
 
 - **Fetch specific verses**:
+
+```bash
+python apps/bible/fetch_azbyka_chapter.py Mt.1.1,3-5
+```
+
+You can also use the flag form:
 
 ```bash
 python apps/bible/fetch_azbyka_chapter.py Mt.1 --verses "1,3-5"
