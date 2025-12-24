@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""
+Fetch per-verse markdown files for a given Bible chapter from azbyka.ru via `crwl`.
+
+Example:
+  python apps/bible/fetch_azbyka_chapter.py Mt.1
+
+Outputs by default to:
+  apps/output/<Book>/Ch<Chapter>/<Book>.<Chapter>.<Verse>.md
+where filename is based on the query (e.g. "Mt.1:1" -> "Mt.1.1.md").
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import re
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+from crawl4ai import AsyncWebCrawler, CacheMode, CrawlerRunConfig
+
+
+AZBYKA_BASE = "https://azbyka.ru/biblia/in/"
+DEFAULT_CSS_SELECTOR = "blockquote.interp-quote, div.interpretation"
+
+
+@dataclass(frozen=True)
+class ChapterRef:
+    book: str
+    chapter: int
+
+    @property
+    def book_dir(self) -> str:
+        return self.book
+
+    @property
+    def chapter_dir(self) -> str:
+        return f"Ch{self.chapter}"
+
+
+def parse_chapter_ref(s: str) -> ChapterRef:
+    """
+    Parse "Mt.1" into (book="Mt", chapter=1)
+    """
+    m = re.fullmatch(r"([A-Za-z0-9]{1,10})\.(\d{1,3})", s.strip())
+    if not m:
+        raise ValueError(f"Invalid chapter ref '{s}'. Expected format like 'Mt.1'.")
+    book = m.group(1)
+    chapter = int(m.group(2))
+    if chapter <= 0:
+        raise ValueError("Chapter must be >= 1")
+    return ChapterRef(book=book, chapter=chapter)
+
+
+def verse_url(ch: ChapterRef, verse: int) -> str:
+    # Use the exact format the user provided, encoded as a query string.
+    # Example: https://azbyka.ru/biblia/in/?Mt.1:1
+    return f"{AZBYKA_BASE}?{ch.book}.{ch.chapter}:{verse}"
+
+
+def verse_query_name(ch: ChapterRef, verse: int) -> str:
+    # Based on url query "Mt.1:1", but replace ":" with "."
+    return f"{ch.book}.{ch.chapter}.{verse}"
+
+
+def fetch_html(url: str, *, timeout_s: int = 30) -> str:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "crawl4ai-chapter-script/1.0 (+https://github.com/unclecode/crawl4ai)",
+            "Accept": "text/html,application/xhtml+xml",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        raw = resp.read()
+    return raw.decode("utf-8", errors="ignore")
+
+
+def extract_html_title(html: str) -> str:
+    m = re.search(r"<title>(.*?)</title>", html, re.IGNORECASE | re.DOTALL)
+    if not m:
+        return ""
+    title = re.sub(r"\s+", " ", m.group(1)).strip()
+    return title
+
+
+def fetch_page_title(url: str, *, timeout_s: int = 30) -> str:
+    html = fetch_html(url, timeout_s=timeout_s)
+    return extract_html_title(html)
+
+
+def discover_verse_numbers(ch: ChapterRef, *, timeout_s: int = 30) -> List[int]:
+    """
+    Discover verses for a chapter by parsing the chapter selector links on verse 1 page.
+
+    This avoids hardcoding verse counts (Matthew 1 isn't 28 verses, for example).
+    """
+    html = fetch_html(verse_url(ch, 1), timeout_s=timeout_s)
+    # Matches: href="/biblia/in/?Mt.1:25"
+    pat = re.compile(r'href="/biblia/in/\?\s*' + re.escape(f"{ch.book}.{ch.chapter}:") + r'(\d{1,3})"')
+    nums = {int(m.group(1)) for m in pat.finditer(html)}
+    if not nums:
+        # Fallback: some pages may use absolute URLs
+        pat2 = re.compile(r'href="https?://azbyka\.ru/biblia/in/\?\s*' + re.escape(f"{ch.book}.{ch.chapter}:") + r'(\d{1,3})"')
+        nums = {int(m.group(1)) for m in pat2.finditer(html)}
+    if not nums:
+        raise RuntimeError(
+            f"Could not discover verse numbers for {ch.book}.{ch.chapter} from azbyka chapter selector."
+        )
+    return sorted(nums)
+
+def strip_markdown_link(text: str) -> str:
+    """
+    Convert a markdown link like "[Text](url)" to "Text".
+    """
+    return re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+
+
+async def crawl_markdown(
+    crawler: AsyncWebCrawler,
+    url: str,
+    *,
+    css_selector: str,
+    timeout_s: int,
+) -> str:
+    """
+    Return (page_title, markdown_body) for the given URL using Crawl4AI library.
+    """
+    cfg = CrawlerRunConfig(
+        css_selector=css_selector,
+        cache_mode=CacheMode.BYPASS,
+        page_timeout=int(timeout_s * 1000),
+    )
+    result = await asyncio.wait_for(crawler.arun(url=url, config=cfg), timeout=timeout_s + 10)
+
+    md = ""
+    if result.markdown is not None:
+        md = result.markdown.raw_markdown or ""
+    return md
+
+
+def parse_verse_spec(spec: str) -> List[int]:
+    """
+    Parse a verse spec like "1,3-5" into a sorted unique list of verse numbers.
+    """
+    spec = spec.strip()
+    if not spec:
+        raise ValueError("Verse spec is empty")
+
+    nums: set[int] = set()
+    for raw_part in spec.split(","):
+        part = raw_part.strip()
+        if not part:
+            raise ValueError(f"Invalid verse spec '{spec}': empty segment")
+
+        if "-" in part:
+            m = re.fullmatch(r"(\d{1,3})\s*-\s*(\d{1,3})", part)
+            if not m:
+                raise ValueError(f"Invalid range '{part}'. Expected like '3-5'.")
+            a, b = int(m.group(1)), int(m.group(2))
+            if a <= 0 or b <= 0:
+                raise ValueError("Verse numbers must be >= 1")
+            if a > b:
+                raise ValueError(f"Invalid range '{part}': start > end")
+            nums.update(range(a, b + 1))
+        else:
+            if not re.fullmatch(r"\d{1,3}", part):
+                raise ValueError(f"Invalid verse '{part}'. Expected a number like '7'.")
+            n = int(part)
+            if n <= 0:
+                raise ValueError("Verse numbers must be >= 1")
+            nums.add(n)
+
+    return sorted(nums)
+
+
+def common_prefix_suffix_lines(all_lines: List[List[str]]) -> Tuple[int, int]:
+    """
+    Return (prefix_len, suffix_len) in lines, where prefix and suffix are common across all documents.
+    """
+    if not all_lines:
+        return (0, 0)
+
+    # Common prefix
+    prefix_len = 0
+    min_len = min(len(x) for x in all_lines)
+    for i in range(min_len):
+        line0 = all_lines[0][i]
+        if all(line0 == doc[i] for doc in all_lines[1:]):
+            prefix_len += 1
+        else:
+            break
+
+    # Common suffix
+    suffix_len = 0
+    for i in range(1, min_len - prefix_len + 1):
+        line0 = all_lines[0][-i]
+        if all(line0 == doc[-i] for doc in all_lines[1:]):
+            suffix_len += 1
+        else:
+            break
+
+    return (prefix_len, suffix_len)
+
+
+def strip_common_header_footer(markdowns: List[str]) -> List[str]:
+    """
+    Strip the common header and footer across all markdown documents (line-wise).
+    """
+    all_lines = [md.splitlines(keepends=True) for md in markdowns]
+    pre, suf = common_prefix_suffix_lines(all_lines)
+    if pre == 0 and suf == 0:
+        return markdowns
+    stripped: List[str] = []
+    for lines in all_lines:
+        kept = lines[pre : (len(lines) - suf if suf else len(lines))]
+        stripped.append("".join(kept))
+    return stripped
+
+
+def ensure_dir(p: Path) -> None:
+    p.mkdir(parents=True, exist_ok=True)
+
+
+def merged_filename(chapter_ref: str, *, verses_spec: Optional[str], is_full_chapter: bool) -> str:
+    """
+    - Full chapter: "Mt.1.md"
+    - Selected verses: "Mt.1.1,3-5.md" (spaces removed)
+    """
+    if is_full_chapter or not verses_spec:
+        return f"{chapter_ref}.md"
+    normalized = re.sub(r"\s+", "", verses_spec)
+    return f"{chapter_ref}.{normalized}.md"
+
+
+def format_single_doc(title: str, url: str, body: str) -> str:
+    # Title without link; URL under the title.
+    body = body.strip("\n")
+    return f"# {title}\n<{url}>\n\n{body}\n"
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Fetch per-verse markdown from azbyka.ru for a given chapter via Crawl4AI library."
+    )
+    parser.add_argument("chapter", help="Chapter ref like 'Mt.1'")
+    parser.add_argument(
+        "--output-base",
+        default=str(Path("apps") / "output"),
+        help="Base folder for outputs (default: apps/output).",
+    )
+    parser.add_argument(
+        "--css-selector",
+        default=DEFAULT_CSS_SELECTOR,
+        help=f"CSS selector to extract verse + commentary (default: {DEFAULT_CSS_SELECTOR}).",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=120,
+        help="Timeout seconds for each `crwl` invocation (default: 120).",
+    )
+    pick_group = parser.add_mutually_exclusive_group()
+    pick_group.add_argument(
+        "--verses",
+        default=None,
+        help='Optional verses to fetch, e.g. "1,3-5" (default: all verses in the chapter).',
+    )
+    pick_group.add_argument(
+        "--max-verses",
+        type=int,
+        default=None,
+        help="Optional cap on verses to fetch (useful for quick tests).",
+    )
+    parser.add_argument(
+        "--no-strip",
+        action="store_true",
+        help="Do not strip common header/footer across verses.",
+    )
+    parser.add_argument(
+        "--no-merge",
+        action="store_true",
+        help="Do not write the merged chapter markdown file.",
+    )
+
+    args = parser.parse_args(argv)
+    ch = parse_chapter_ref(args.chapter)
+    out_base = Path(args.output_base)
+
+    discovered = discover_verse_numbers(ch)
+
+    if args.verses is not None:
+        requested = parse_verse_spec(args.verses)
+        discovered_set = set(discovered)
+        missing = [v for v in requested if v not in discovered_set]
+        if missing:
+            raise SystemExit(
+                f"Requested verse(s) not found for {ch.book}.{ch.chapter}: {missing}. "
+                f"Available: {discovered[0]}-{discovered[-1]} (total {len(discovered)})."
+            )
+        # Preserve the chapter order as advertised by azbyka
+        verse_nums = [v for v in discovered if v in set(requested)]
+    else:
+        verse_nums = discovered
+        if args.max_verses is not None:
+            verse_nums = verse_nums[: max(0, args.max_verses)]
+
+    out_dir = out_base / ch.book_dir / ch.chapter_dir
+    ensure_dir(out_dir)
+
+    async def run() -> None:
+        # Fetch all bodies first (so stripping is consistent), then write.
+        titles: List[str] = []
+        urls: List[str] = []
+        bodies: List[str] = []
+
+        async with AsyncWebCrawler() as crawler:
+            for v in verse_nums:
+                url = verse_url(ch, v)
+                # Title: fetch from <title> (metadata is empty when css_selector is used).
+                title = strip_markdown_link(fetch_page_title(url, timeout_s=30)).strip() or url
+                body_md = await crawl_markdown(crawler, url, css_selector=args.css_selector, timeout_s=args.timeout)
+                titles.append(title)
+                urls.append(url)
+                bodies.append(body_md)
+
+        if not args.no_strip:
+            bodies[:] = strip_common_header_footer(bodies)
+
+        docs: List[str] = []
+        for v, title, url, body in zip(verse_nums, titles, urls, bodies):
+            name = verse_query_name(ch, v)
+            out_file = out_dir / f"{name}.md"
+            doc = format_single_doc(title=title, url=url, body=body)
+            out_file.write_text(doc, encoding="utf-8")
+            docs.append(doc)
+
+        if not args.no_merge:
+            is_full = args.verses is None and args.max_verses is None
+            merged_name = merged_filename(args.chapter, verses_spec=args.verses, is_full_chapter=is_full)
+            merged_path = out_dir / merged_name
+            merged_path.write_text("\n\n---\n\n".join(docs).rstrip() + "\n", encoding="utf-8")
+
+    asyncio.run(run())
+
+    print(f"Wrote {len(verse_nums)} verses to {out_dir}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
