@@ -56,6 +56,13 @@ python apps/bible/fetch_azbyka_chapter.py Mt.1 --output-base /absolute/path/to/o
 python apps/bible/fetch_azbyka_chapter.py Mt.1 --max-verses 3
 ```
 
+- **Skip already-downloaded verses (default) / overwrite (force)**:
+
+```bash
+python apps/bible/fetch_azbyka_chapter.py Mt.1
+python apps/bible/fetch_azbyka_chapter.py Mt.1 --force
+```
+
 - **Disable header/footer stripping (normally a no-op because we extract only the verse block)**:
 
 ```bash

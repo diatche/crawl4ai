@@ -113,11 +113,6 @@ def extract_html_title(html: str) -> str:
     return title
 
 
-def fetch_page_title(url: str, *, timeout_s: int = 30) -> str:
-    html = fetch_html(url, timeout_s=timeout_s)
-    return extract_html_title(html)
-
-
 def discover_verse_numbers(ch: ChapterRef, *, timeout_s: int = 30) -> List[int]:
     """
     Discover verses for a chapter by parsing the chapter selector links on verse 1 page.
@@ -151,7 +146,7 @@ async def crawl_markdown(
     *,
     css_selector: str,
     timeout_s: int,
-) -> str:
+) -> Tuple[str, str]:
     """
     Return (page_title, markdown_body) for the given URL using Crawl4AI library.
     """
@@ -162,10 +157,14 @@ async def crawl_markdown(
     )
     result = await asyncio.wait_for(crawler.arun(url=url, config=cfg), timeout=timeout_s + 10)
 
+    title = strip_markdown_link(extract_html_title(result.html or "")).strip()
+    if not title:
+        title = url
+
     md = ""
     if result.markdown is not None:
         md = result.markdown.raw_markdown or ""
-    return md
+    return title, md
 
 
 def parse_verse_spec(spec: str) -> List[int]:
@@ -314,6 +313,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="store_true",
         help="Do not write the merged chapter markdown file.",
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-fetch and overwrite existing verse outputs instead of skipping them.",
+    )
 
     args = parser.parse_args(argv)
     ch, chapter_ref_str, verses_from_ref = parse_chapter_and_optional_verses(args.ref)
@@ -348,31 +352,62 @@ def main(argv: Optional[List[str]] = None) -> int:
     ensure_dir(out_dir)
 
     async def run() -> None:
-        # Fetch all bodies first (so stripping is consistent), then write.
-        titles: List[str] = []
-        urls: List[str] = []
-        bodies: List[str] = []
+        # We can skip verses that already have an output unless --force is set.
+        # If any verses are skipped (existing files reused), we avoid re-stripping content
+        # to prevent rewriting existing outputs unexpectedly.
+        items = []
+        reused_existing = False
 
         async with AsyncWebCrawler() as crawler:
             for v in verse_nums:
                 url = verse_url(ch, v)
-                # Title: fetch from <title> (metadata is empty when css_selector is used).
-                title = strip_markdown_link(fetch_page_title(url, timeout_s=30)).strip() or url
-                body_md = await crawl_markdown(crawler, url, css_selector=args.css_selector, timeout_s=args.timeout)
-                titles.append(title)
-                urls.append(url)
-                bodies.append(body_md)
+                name = verse_query_name(ch, v)
+                out_file = out_dir / f"{name}.md"
 
-        if not args.no_strip:
-            bodies[:] = strip_common_header_footer(bodies)
+                if out_file.exists() and not args.force:
+                    reused_existing = True
+                    items.append(
+                        {
+                            "verse": v,
+                            "out_file": out_file,
+                            "doc": out_file.read_text(encoding="utf-8", errors="ignore"),
+                            "write": False,
+                        }
+                    )
+                    continue
+
+                title, body_md = await crawl_markdown(
+                    crawler,
+                    url,
+                    css_selector=args.css_selector,
+                    timeout_s=args.timeout,
+                )
+                items.append(
+                    {
+                        "verse": v,
+                        "out_file": out_file,
+                        "title": title,
+                        "url": url,
+                        "body": body_md,
+                        "write": True,
+                    }
+                )
+
+        # Strip common header/footer only when we're generating all verse bodies fresh.
+        if not args.no_strip and not reused_existing:
+            bodies = [it["body"] for it in items]  # type: ignore[index]
+            bodies = strip_common_header_footer(bodies)
+            for it, body in zip(items, bodies):
+                it["body"] = body
 
         docs: List[str] = []
-        for v, title, url, body in zip(verse_nums, titles, urls, bodies):
-            name = verse_query_name(ch, v)
-            out_file = out_dir / f"{name}.md"
-            doc = format_single_doc(title=title, url=url, body=body)
-            out_file.write_text(doc, encoding="utf-8")
-            docs.append(doc)
+        for it in items:
+            if it.get("write"):
+                doc = format_single_doc(title=it["title"], url=it["url"], body=it["body"])  # type: ignore[index]
+                it["out_file"].write_text(doc, encoding="utf-8")  # type: ignore[index]
+                docs.append(doc)
+            else:
+                docs.append(it["doc"])  # type: ignore[index]
 
         if not args.no_merge:
             is_full = verses_spec is None and args.max_verses is None
