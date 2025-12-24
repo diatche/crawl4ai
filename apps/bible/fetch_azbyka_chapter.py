@@ -16,6 +16,7 @@ import argparse
 import asyncio
 import re
 import urllib.request
+from urllib.error import URLError, HTTPError
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -113,6 +114,18 @@ def extract_html_title(html: str) -> str:
     return title
 
 
+def fetch_page_title(url: str, *, timeout_s: int = 30) -> str:
+    """
+    Fetch <title> using a simple HTTP GET (no browser). This is intentionally separate from Crawl4AI
+    because when css_selector is used, Crawl4AI's returned HTML is a reduced fragment without <head>.
+    """
+    try:
+        html = fetch_html(url, timeout_s=timeout_s)
+    except (HTTPError, URLError):
+        return ""
+    return extract_html_title(html)
+
+
 def discover_verse_numbers(ch: ChapterRef, *, timeout_s: int = 30) -> List[int]:
     """
     Discover verses for a chapter by parsing the chapter selector links on verse 1 page.
@@ -146,9 +159,9 @@ async def crawl_markdown(
     *,
     css_selector: str,
     timeout_s: int,
-) -> Tuple[str, str]:
+) -> str:
     """
-    Return (page_title, markdown_body) for the given URL using Crawl4AI library.
+    Return markdown body for the given URL using Crawl4AI library.
     """
     cfg = CrawlerRunConfig(
         css_selector=css_selector,
@@ -157,14 +170,10 @@ async def crawl_markdown(
     )
     result = await asyncio.wait_for(crawler.arun(url=url, config=cfg), timeout=timeout_s + 10)
 
-    title = strip_markdown_link(extract_html_title(result.html or "")).strip()
-    if not title:
-        title = url
-
     md = ""
     if result.markdown is not None:
         md = result.markdown.raw_markdown or ""
-    return title, md
+    return md
 
 
 def parse_verse_spec(spec: str) -> List[int]:
@@ -235,6 +244,10 @@ def strip_common_header_footer(markdowns: List[str]) -> List[str]:
     """
     Strip the common header and footer across all markdown documents (line-wise).
     """
+    # With a single document, "common header/footer across verses" is undefined;
+    # treat it as a no-op to avoid stripping the entire content.
+    if len(markdowns) < 2:
+        return markdowns
     all_lines = [md.splitlines(keepends=True) for md in markdowns]
     pre, suf = common_prefix_suffix_lines(all_lines)
     if pre == 0 and suf == 0:
@@ -376,12 +389,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     )
                     continue
 
-                title, body_md = await crawl_markdown(
-                    crawler,
-                    url,
-                    css_selector=args.css_selector,
-                    timeout_s=args.timeout,
-                )
+                title = strip_markdown_link(fetch_page_title(url, timeout_s=30)).strip() or url
+                body_md = await crawl_markdown(crawler, url, css_selector=args.css_selector, timeout_s=args.timeout)
                 items.append(
                     {
                         "verse": v,
