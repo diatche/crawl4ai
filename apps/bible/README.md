@@ -14,12 +14,12 @@ python apps/bible/fetch_azbyka_chapter.py Mt.1
 
 By default, files are written under:
 
-- **`apps/output/<Book>/Ch<Chapter>/`**
+- **`apps/output/<Book>/<Book>.<Chapter>/`**
 
 For example:
 
-- `apps/output/Mt/Ch1/Mt.1.1.md`
-- `apps/output/Mt/Ch1/Mt.1.2.md`
+- `apps/output/Mt/Mt.1/Mt.1.1.md`
+- `apps/output/Mt/Mt.1/Mt.1.2.md`
 
 Filename is based on the query (`Mt.1:1`) with `:` replaced by `.` → `Mt.1.1.md`.
 

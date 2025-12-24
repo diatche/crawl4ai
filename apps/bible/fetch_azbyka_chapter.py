@@ -39,7 +39,8 @@ class ChapterRef:
 
     @property
     def chapter_dir(self) -> str:
-        return f"Ch{self.chapter}"
+        # Folder name requested: "<Book>.<Chapter>" (e.g. "Mt.1") instead of "Ch<Chapter>"
+        return f"{self.book}.{self.chapter}"
 
 
 def parse_chapter_ref(s: str) -> ChapterRef:
