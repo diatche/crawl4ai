@@ -14,18 +14,25 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+import fcntl
+import random
 import re
+import time
 import urllib.request
 from urllib.error import URLError, HTTPError
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Iterator, List, Optional, Tuple
 
 from crawl4ai import AsyncWebCrawler, CacheMode, CrawlerRunConfig
 
 
 AZBYKA_BASE = "https://azbyka.ru/biblia/in/"
 DEFAULT_CSS_SELECTOR = "blockquote.interp-quote, div.interpretation"
+DEFAULT_REQUEST_COOLDOWN_S = 8.0
+DEFAULT_REQUEST_JITTER_S = 4.0
+DEFAULT_LOCK_FILE = Path("/tmp/openclaw_azbyka_fetch.lock")
 
 
 @dataclass(frozen=True)
@@ -125,6 +132,35 @@ def fetch_page_title(url: str, *, timeout_s: int = 30) -> str:
     except (HTTPError, URLError):
         return ""
     return extract_html_title(html)
+
+
+@contextlib.contextmanager
+def single_instance_lock(lock_file: Path) -> Iterator[None]:
+    """
+    Prevent concurrent Azbyka fetches from this machine. Parallel runs are risky because
+    each chapter expands into many page requests and Azbyka blocks aggressively.
+    """
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    with lock_file.open("w", encoding="utf-8") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise SystemExit(
+                f"Another Azbyka fetch appears to be running; refusing parallel run. "
+                f"Lock: {lock_file}"
+            ) from exc
+        fh.write(f"pid={__import__('os').getpid()} started={int(time.time())}\n")
+        fh.flush()
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def cooldown_seconds(base_s: float, jitter_s: float) -> float:
+    if base_s <= 0 and jitter_s <= 0:
+        return 0.0
+    return max(0.0, base_s) + random.uniform(0.0, max(0.0, jitter_s))
 
 
 def discover_verse_numbers(ch: ChapterRef, *, timeout_s: int = 30) -> List[int]:
@@ -332,6 +368,28 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="store_true",
         help="Re-fetch and overwrite existing verse outputs instead of skipping them.",
     )
+    parser.add_argument(
+        "--request-cooldown",
+        type=float,
+        default=DEFAULT_REQUEST_COOLDOWN_S,
+        help=f"Seconds to wait before each fetched verse after the first (default: {DEFAULT_REQUEST_COOLDOWN_S}).",
+    )
+    parser.add_argument(
+        "--request-jitter",
+        type=float,
+        default=DEFAULT_REQUEST_JITTER_S,
+        help=f"Additional random seconds added to each cooldown (default: 0-{DEFAULT_REQUEST_JITTER_S}).",
+    )
+    parser.add_argument(
+        "--lock-file",
+        default=str(DEFAULT_LOCK_FILE),
+        help=f"Lock file used to prevent parallel Azbyka fetches (default: {DEFAULT_LOCK_FILE}).",
+    )
+    parser.add_argument(
+        "--no-lock",
+        action="store_true",
+        help="Disable the single-instance lock. Use only for debugging; parallel Azbyka fetches risk blocking.",
+    )
 
     args = parser.parse_args(argv)
     ch, chapter_ref_str, verses_from_ref = parse_chapter_and_optional_verses(args.ref)
@@ -371,6 +429,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         # to prevent rewriting existing outputs unexpectedly.
         items = []
         reused_existing = False
+        fetched_count = 0
 
         async with AsyncWebCrawler() as crawler:
             for v in verse_nums:
@@ -390,8 +449,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                     )
                     continue
 
+                if fetched_count > 0:
+                    delay = cooldown_seconds(args.request_cooldown, args.request_jitter)
+                    print(f"Cooling down {delay:.1f}s before fetching {name}...", flush=True)
+                    await asyncio.sleep(delay)
+
                 title = strip_markdown_link(fetch_page_title(url, timeout_s=30)).strip() or url
                 body_md = await crawl_markdown(crawler, url, css_selector=args.css_selector, timeout_s=args.timeout)
+                fetched_count += 1
                 items.append(
                     {
                         "verse": v,
@@ -426,7 +491,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             merged_path = out_base / ch.book_dir / merged_name
             merged_path.write_text("\n\n---\n\n".join(docs).rstrip() + "\n", encoding="utf-8")
 
-    asyncio.run(run())
+    if args.no_lock:
+        asyncio.run(run())
+    else:
+        with single_instance_lock(Path(args.lock_file)):
+            asyncio.run(run())
 
     print(f"Wrote {len(verse_nums)} verses to {out_dir}")
     return 0
@@ -434,5 +503,3 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
-
