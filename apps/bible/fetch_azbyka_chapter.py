@@ -16,10 +16,12 @@ import argparse
 import asyncio
 import contextlib
 import fcntl
+import gzip
 import random
 import re
 import time
 import urllib.request
+import zlib
 from urllib.error import URLError, HTTPError
 from dataclasses import dataclass
 from pathlib import Path
@@ -107,10 +109,16 @@ def fetch_html(url: str, *, timeout_s: int = 30) -> str:
         headers={
             "User-Agent": "crawl4ai-chapter-script/1.0 (+https://github.com/unclecode/crawl4ai)",
             "Accept": "text/html,application/xhtml+xml",
+            "Accept-Encoding": "gzip, deflate",
         },
     )
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         raw = resp.read()
+        encoding = resp.headers.get("Content-Encoding", "").lower()
+    if encoding == "gzip":
+        raw = gzip.decompress(raw)
+    elif encoding == "deflate":
+        raw = zlib.decompress(raw)
     return raw.decode("utf-8", errors="ignore")
 
 
